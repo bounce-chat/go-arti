@@ -9,10 +9,6 @@ package arti
 type artiConfig struct {
 	// DataDirectory is where Arti keeps state and its directory cache.
 	DataDirectory string `json:"data_directory"`
-	// SocksPort is "auto", "disabled", or a port number.
-	SocksPort string `json:"socks_port"`
-	// SocksBindAddress is the interface the SOCKS listener binds.
-	SocksBindAddress string `json:"socks_bind_address"`
 	// DisableNetwork starts the client without connecting.
 	DisableNetwork bool `json:"disable_network"`
 	// UseBridges enables the configured bridges.
@@ -34,27 +30,19 @@ type bootstrapStatus struct {
 	Liveness string `json:"liveness"`
 }
 
-// onionPort is one virtual-to-local port mapping.
-type onionPort struct {
-	// VirtualPort is the port exposed on the onion address.
-	VirtualPort uint16 `json:"virtual_port"`
-	// Target is where to forward it, as host:port.
-	Target string `json:"target"`
-}
-
-// onionAddRequest is the JSON accepted by arti_onion_add.
+// onionAddRequest is the JSON accepted by arti_onion_listen.
 type onionAddRequest struct {
 	// KeyType is "NEW" or "ED25519-V3".
 	KeyType string `json:"key_type"`
 	// KeyBlob is "BEST"/"ED25519-V3" for NEW, otherwise the base64 secret.
 	KeyBlob string `json:"key_blob"`
-	// Ports must have at least one entry.
-	Ports []onionPort `json:"ports"`
+	// Ports must have at least one non-zero virtual port.
+	Ports []uint16 `json:"ports"`
 	// DiscardPK suppresses the key in the response.
 	DiscardPK bool `json:"discard_pk"`
 }
 
-// onionAddResponse is the JSON returned by arti_onion_add.
+// onionAddResponse is the JSON returned by arti_onion_listen.
 type onionAddResponse struct {
 	// ServiceID is the onion address, without the ".onion" suffix.
 	ServiceID string `json:"service_id"`

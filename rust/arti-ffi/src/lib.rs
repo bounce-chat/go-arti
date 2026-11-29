@@ -17,7 +17,7 @@ pub mod events;
 pub mod ffi;
 pub mod logs;
 pub mod onion;
-pub mod socks;
+pub mod stream;
 
 /// The Arti version this library is built against, as reported to callers.
 ///

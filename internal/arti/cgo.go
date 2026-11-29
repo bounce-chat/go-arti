@@ -92,18 +92,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"os"
 	"runtime"
 	"sync"
 	"time"
 	"unsafe"
 )
 
-// artiClient is a handle on the Rust-side client. It implements backend.
+// artiClient is a handle on the Rust-side client.
 //
-// The handle is guarded because it outlives a single goroutine: the control
-// server calls into it (SIGNAL HALT) while Wait is free to release it. Every
-// call therefore holds the lock for its duration, so a freed handle can never
-// be passed back across the FFI boundary.
+// The handle is guarded because it outlives a single goroutine: calls run
+// concurrently while Close eventually frees it. Every call holds the read lock
+// for its duration, and Close signals Shutdown (under the read lock) before
+// acquiring the write lock to free the handle, so blocked calls wake up and
+// release their read lock before free runs.
 type artiClient struct {
 	mu     sync.RWMutex
 	handle *C.arti_client_t
@@ -128,13 +132,13 @@ func newArtiClient(configJSON string) (*artiClient, error) {
 		return nil, takeErr(cerr, "failed to create tor client")
 	}
 	c := &artiClient{handle: handle}
-	// A caller that drops the process without closing it should not leak the
+	// A caller that drops the client without closing it should not leak the
 	// Rust-side client and its runtime threads.
 	runtime.SetFinalizer(c, func(c *artiClient) { c.free() })
 	return c, nil
 }
 
-// start brings up the listeners and background tasks. It does not block.
+// start brings up the background tasks. It does not block.
 func (c *artiClient) start() error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -148,25 +152,7 @@ func (c *artiClient) start() error {
 	return nil
 }
 
-// wait blocks until the client shuts down.
-//
-// This holds the read lock for as long as it blocks, which is what keeps free
-// from running underneath it.
-//
-// That relies on an ordering embeddedProcess enforces: free is only called
-// after wait has returned. Calling free while wait is in flight would deadlock,
-// because Go's RWMutex gives a waiting writer priority and would then also
-// block the Shutdown that wait is waiting for.
-func (c *artiClient) wait() {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.handle == nil {
-		return
-	}
-	C.arti_client_wait(c.handle)
-}
-
-// Shutdown asks the client to stop, unblocking wait.
+// Shutdown asks the client to stop, unblocking dials, accepts, and streams.
 func (c *artiClient) Shutdown() {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -187,10 +173,10 @@ func (c *artiClient) free() {
 	runtime.SetFinalizer(c, nil)
 }
 
-// Version implements backend.
+// Version returns the Arti version string.
 func (c *artiClient) Version() string { return providerVersion() }
 
-// BootstrapStatus implements backend.
+// BootstrapStatus queries the current bootstrap snapshot.
 func (c *artiClient) BootstrapStatus() (bootstrapStatus, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -209,7 +195,7 @@ func (c *artiClient) BootstrapStatus() (bootstrapStatus, error) {
 	return status, nil
 }
 
-// SetNetworkEnabled implements backend.
+// SetNetworkEnabled enables or disables Tor network activity.
 func (c *artiClient) SetNetworkEnabled(enabled bool) error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -227,7 +213,7 @@ func (c *artiClient) SetNetworkEnabled(enabled bool) error {
 	return nil
 }
 
-// NetworkEnabled implements backend.
+// NetworkEnabled reports whether Tor network activity is enabled.
 func (c *artiClient) NetworkEnabled() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -237,62 +223,65 @@ func (c *artiClient) NetworkEnabled() bool {
 	return C.arti_network_enabled(c.handle) == 1
 }
 
-// SocksAddr implements backend.
-func (c *artiClient) SocksAddr() string {
+// Connect opens an outbound Tor stream directly over FFI.
+func (c *artiClient) Connect(host string, port uint16, address string, cancel *cancelToken) (*artiConn, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.handle == nil {
-		return ""
+		return nil, errClosed
 	}
-	return takeString(C.arti_socks_addr(c.handle))
+
+	chost := C.CString(host)
+	defer C.free(unsafe.Pointer(chost))
+
+	var cancelHandle *C.arti_cancel_t
+	if cancel != nil {
+		cancel.mu.RLock()
+		defer cancel.mu.RUnlock()
+		cancelHandle = cancel.handle
+	}
+
+	var cerr *C.char
+	stream := C.arti_client_connect(c.handle, chost, C.uint16_t(port), cancelHandle, &cerr)
+	if stream == nil {
+		return nil, takeErr(cerr, "failed to connect through tor")
+	}
+	return newArtiConn(stream, streamAddr("tor"), streamAddr(address)), nil
 }
 
-// OnionAdd implements backend.
-func (c *artiClient) OnionAdd(req onionAddRequest) (onionAddResponse, error) {
+// OnionListen launches an onion service and returns its metadata and listener.
+func (c *artiClient) OnionListen(req onionAddRequest) (onionAddResponse, *artiOnion, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
 	var resp onionAddResponse
 	if c.handle == nil {
-		return resp, errClosed
+		return resp, nil, errClosed
 	}
 
 	encoded, err := json.Marshal(req)
 	if err != nil {
-		return resp, fmt.Errorf("cannot encode onion request: %w", err)
+		return resp, nil, fmt.Errorf("cannot encode onion request: %w", err)
 	}
 	creq := C.CString(string(encoded))
 	defer C.free(unsafe.Pointer(creq))
 
+	var cresp *C.char
 	var cerr *C.char
-	raw := takeString(C.arti_onion_add(c.handle, creq, &cerr))
-	if raw == "" {
-		return resp, takeErr(cerr, "failed to create onion service")
+	handle := C.arti_onion_listen(c.handle, creq, &cresp, &cerr)
+	if handle == nil {
+		takeString(cresp)
+		return resp, nil, takeErr(cerr, "failed to create onion service")
 	}
+	raw := takeString(cresp)
 	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
-		return resp, fmt.Errorf("malformed onion response: %w", err)
+		C.arti_onion_free(handle)
+		return resp, nil, fmt.Errorf("malformed onion response: %w", err)
 	}
-	return resp, nil
+	return resp, newArtiOnion(handle), nil
 }
 
-// OnionDel implements backend.
-func (c *artiClient) OnionDel(serviceID string) error {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	if c.handle == nil {
-		return errClosed
-	}
-	cid := C.CString(serviceID)
-	defer C.free(unsafe.Pointer(cid))
-
-	var cerr *C.char
-	if C.arti_onion_del(c.handle, cid, &cerr) != 0 {
-		return takeErr(cerr, "failed to remove onion service")
-	}
-	return nil
-}
-
-// NextEvent implements backend.
+// NextEvent waits up to timeout for the next asynchronous event.
 func (c *artiClient) NextEvent(timeout time.Duration) (*artiEvent, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -313,6 +302,263 @@ func (c *artiClient) NextEvent(timeout time.Duration) (*artiEvent, error) {
 	}
 	return &ev, nil
 }
+
+// cancelToken wraps a one-shot Rust cancellation token so context.AfterFunc
+// can wake an in-flight dial without racing free.
+type cancelToken struct {
+	mu     sync.RWMutex
+	handle *C.arti_cancel_t
+}
+
+func newCancelToken() *cancelToken {
+	return &cancelToken{handle: C.arti_cancel_new()}
+}
+
+func (t *cancelToken) cancel() {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.handle != nil {
+		C.arti_cancel_trigger(t.handle)
+	}
+}
+
+func (t *cancelToken) free() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.handle != nil {
+		C.arti_cancel_free(t.handle)
+		t.handle = nil
+	}
+}
+
+// artiOnion wraps a Rust-side OnionListener handle.
+type artiOnion struct {
+	mu        sync.RWMutex
+	handle    *C.arti_onion_t
+	closeOnce sync.Once
+}
+
+func newArtiOnion(handle *C.arti_onion_t) *artiOnion {
+	o := &artiOnion{handle: handle}
+	runtime.SetFinalizer(o, func(o *artiOnion) { o.Close() })
+	return o
+}
+
+// Accept waits for the next inbound stream on the onion service.
+func (o *artiOnion) Accept(serviceID string, fallbackPort int) (net.Conn, error) {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	if o.handle == nil {
+		return nil, &net.OpError{
+			Op:   "accept",
+			Net:  "tcp",
+			Addr: onionAddr{id: serviceID, port: fallbackPort},
+			Err:  net.ErrClosed,
+		}
+	}
+
+	var port C.uint16_t
+	var closed C.int
+	var cerr *C.char
+	stream := C.arti_onion_accept(o.handle, &port, &closed, &cerr)
+	if stream == nil {
+		if closed != 0 {
+			return nil, &net.OpError{
+				Op:   "accept",
+				Net:  "tcp",
+				Addr: onionAddr{id: serviceID, port: fallbackPort},
+				Err:  net.ErrClosed,
+			}
+		}
+		return nil, &net.OpError{
+			Op:   "accept",
+			Net:  "tcp",
+			Addr: onionAddr{id: serviceID, port: fallbackPort},
+			Err:  takeErr(cerr, "failed to accept onion stream"),
+		}
+	}
+
+	return newArtiConn(stream, onionAddr{id: serviceID, port: int(port)}, streamAddr("tor")), nil
+}
+
+// Close stops publishing, wakes any blocked Accept, and releases the handle.
+func (o *artiOnion) Close() error {
+	o.closeOnce.Do(func() {
+		o.mu.RLock()
+		if o.handle != nil {
+			C.arti_onion_close(o.handle)
+		}
+		o.mu.RUnlock()
+
+		o.mu.Lock()
+		if o.handle != nil {
+			C.arti_onion_free(o.handle)
+			o.handle = nil
+		}
+		runtime.SetFinalizer(o, nil)
+		o.mu.Unlock()
+	})
+	return nil
+}
+
+// artiConn implements net.Conn over an in-process Rust Arti stream handle.
+type artiConn struct {
+	mu         sync.RWMutex
+	handle     *C.arti_stream_t
+	closeOnce  sync.Once
+	localAddr  net.Addr
+	remoteAddr net.Addr
+}
+
+func newArtiConn(handle *C.arti_stream_t, localAddr, remoteAddr net.Addr) *artiConn {
+	c := &artiConn{
+		handle:     handle,
+		localAddr:  localAddr,
+		remoteAddr: remoteAddr,
+	}
+	runtime.SetFinalizer(c, func(c *artiConn) { c.Close() })
+	return c
+}
+
+func (c *artiConn) opErr(op string, err error) error {
+	return &net.OpError{
+		Op:     op,
+		Net:    "tcp",
+		Source: c.localAddr,
+		Addr:   c.remoteAddr,
+		Err:    err,
+	}
+}
+
+func (c *artiConn) Read(p []byte) (int, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.handle == nil {
+		return 0, c.opErr("read", net.ErrClosed)
+	}
+
+	bufPtr := (*C.uchar)(unsafe.Pointer(&emptyMessage[0]))
+	if len(p) > 0 {
+		bufPtr = (*C.uchar)(unsafe.Pointer(&p[0]))
+	}
+
+	var outN C.size_t
+	var cerr *C.char
+	rc := C.arti_stream_read(c.handle, bufPtr, C.size_t(len(p)), &outN, &cerr)
+	n := int(outN)
+	switch rc {
+	case C.ARTI_IO_OK:
+		if len(p) > 0 && n == 0 {
+			return 0, io.EOF
+		}
+		return n, nil
+	case C.ARTI_IO_TIMEOUT:
+		return n, c.opErr("read", os.ErrDeadlineExceeded)
+	case C.ARTI_IO_CLOSED:
+		return n, c.opErr("read", net.ErrClosed)
+	default:
+		return n, c.opErr("read", takeErr(cerr, "stream read failed"))
+	}
+}
+
+func (c *artiConn) Write(p []byte) (int, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.handle == nil {
+		return 0, c.opErr("write", net.ErrClosed)
+	}
+
+	bufPtr := (*C.uchar)(unsafe.Pointer(&emptyMessage[0]))
+	if len(p) > 0 {
+		bufPtr = (*C.uchar)(unsafe.Pointer(&p[0]))
+	}
+
+	var outN C.size_t
+	var cerr *C.char
+	rc := C.arti_stream_write(c.handle, bufPtr, C.size_t(len(p)), &outN, &cerr)
+	n := int(outN)
+	switch rc {
+	case C.ARTI_IO_OK:
+		return n, nil
+	case C.ARTI_IO_TIMEOUT:
+		return n, c.opErr("write", os.ErrDeadlineExceeded)
+	case C.ARTI_IO_CLOSED:
+		return n, c.opErr("write", net.ErrClosed)
+	default:
+		return n, c.opErr("write", takeErr(cerr, "stream write failed"))
+	}
+}
+
+func (c *artiConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.mu.RLock()
+		if c.handle != nil {
+			C.arti_stream_close(c.handle)
+		}
+		c.mu.RUnlock()
+
+		c.mu.Lock()
+		if c.handle != nil {
+			C.arti_stream_free(c.handle)
+			c.handle = nil
+		}
+		runtime.SetFinalizer(c, nil)
+		c.mu.Unlock()
+	})
+	return nil
+}
+
+func (c *artiConn) LocalAddr() net.Addr  { return c.localAddr }
+func (c *artiConn) RemoteAddr() net.Addr { return c.remoteAddr }
+
+func (c *artiConn) SetDeadline(t time.Time) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.handle == nil {
+		return c.opErr("set", net.ErrClosed)
+	}
+	ns := relDeadlineNanos(t)
+	C.arti_stream_set_read_deadline(c.handle, ns)
+	C.arti_stream_set_write_deadline(c.handle, ns)
+	return nil
+}
+
+func (c *artiConn) SetReadDeadline(t time.Time) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.handle == nil {
+		return c.opErr("set", net.ErrClosed)
+	}
+	C.arti_stream_set_read_deadline(c.handle, relDeadlineNanos(t))
+	return nil
+}
+
+func (c *artiConn) SetWriteDeadline(t time.Time) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.handle == nil {
+		return c.opErr("set", net.ErrClosed)
+	}
+	C.arti_stream_set_write_deadline(c.handle, relDeadlineNanos(t))
+	return nil
+}
+
+func relDeadlineNanos(t time.Time) C.int64_t {
+	if t.IsZero() {
+		return -1
+	}
+	d := time.Until(t)
+	if d <= 0 {
+		return 0
+	}
+	return C.int64_t(d.Nanoseconds())
+}
+
+// streamAddr is a net.Addr for an in-process Tor stream endpoint.
+type streamAddr string
+
+func (streamAddr) Network() string  { return "tcp" }
+func (a streamAddr) String() string { return string(a) }
 
 // takeString converts an owned C string to Go and frees it.
 func takeString(s *C.char) string {
@@ -370,7 +616,7 @@ func signExpanded(secret, message []byte) ([]byte, error) {
 	return out, nil
 }
 
-// emptyMessage backs the pointer handed across for a zero-length message.
+// emptyMessage backs the pointer handed across for a zero-length buffer.
 var emptyMessage = [1]byte{}
 
 // enableLogging installs Arti's log subscriber at the given filter.

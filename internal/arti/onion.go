@@ -1,6 +1,7 @@
 package arti
 
-// Onion services, presented as ordinary net.Listeners.
+// Onion services, presented as ordinary net.Listeners backed by in-process FFI
+// streams rather than a localhost socket.
 
 import (
 	"context"
@@ -42,8 +43,8 @@ type OnionService struct {
 	privateKey []byte
 	ports      []int
 
-	// local receives connections that Arti forwards to us.
-	local net.Listener
+	// listener accepts inbound rendezvous streams directly over FFI.
+	listener *artiOnion
 
 	// published is closed once the service is reachable, or carries the
 	// reason it failed.
@@ -70,18 +71,9 @@ func (c *Client) Listen(ctx context.Context, cfg OnionConfig) (*OnionService, er
 		ports = []int{80}
 	}
 
-	// Arti forwards rendezvous connections to a local address. Binding port 0
-	// on loopback keeps that detail out of the caller's way.
-	local, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, fmt.Errorf("arti: cannot create local listener: %w", err)
-	}
-	localAddr := local.Addr().String()
-
 	req := onionAddRequest{KeyType: "NEW", KeyBlob: "ED25519-V3"}
 	if cfg.PrivateKey != nil {
 		if len(cfg.PrivateKey) != PrivateKeySize {
-			local.Close()
 			return nil, fmt.Errorf("arti: private key must be %d bytes, got %d",
 				PrivateKeySize, len(cfg.PrivateKey))
 		}
@@ -90,44 +82,37 @@ func (c *Client) Listen(ctx context.Context, cfg OnionConfig) (*OnionService, er
 	}
 	for _, port := range ports {
 		if port <= 0 || port > 65535 {
-			local.Close()
 			return nil, fmt.Errorf("arti: invalid virtual port %d", port)
 		}
-		req.Ports = append(req.Ports, onionPort{
-			VirtualPort: uint16(port),
-			Target:      localAddr,
-		})
+		req.Ports = append(req.Ports, uint16(port))
 	}
 
 	svc := &OnionService{
 		client:    c,
 		ports:     ports,
-		local:     local,
 		published: make(chan struct{}),
 	}
 
-	// Register before launching: publication can complete before the call
-	// returns, and the event has to find a service to deliver to.
+	// Check before launching so we do not start a service on a closed client.
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		local.Close()
 		return nil, errors.New("arti: client is closed")
 	}
 	pending := c.onions
 	c.mu.Unlock()
 
-	resp, err := c.backend.OnionAdd(req)
+	resp, listener, err := c.backend.OnionListen(req)
 	if err != nil {
-		local.Close()
 		return nil, err
 	}
 
 	svc.id = resp.ServiceID
+	svc.listener = listener
 	if resp.SecretKey != "" {
 		key, decodeErr := base64.StdEncoding.DecodeString(resp.SecretKey)
 		if decodeErr != nil {
-			local.Close()
+			listener.Close()
 			return nil, fmt.Errorf("arti: malformed key in response: %w", decodeErr)
 		}
 		svc.privateKey = key
@@ -136,6 +121,11 @@ func (c *Client) Listen(ctx context.Context, cfg OnionConfig) (*OnionService, er
 	}
 
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		listener.Close()
+		return nil, errors.New("arti: client is closed")
+	}
 	pending[svc.id] = svc
 	c.mu.Unlock()
 
@@ -200,7 +190,9 @@ func (s *OnionService) PublicKey() (ed25519.PublicKey, error) {
 }
 
 // Accept implements [net.Listener].
-func (s *OnionService) Accept() (net.Conn, error) { return s.local.Accept() }
+func (s *OnionService) Accept() (net.Conn, error) {
+	return s.listener.Accept(s.id, s.ports[0])
+}
 
 // Addr implements [net.Listener], reporting the onion address.
 func (s *OnionService) Addr() net.Addr { return onionAddr{id: s.id, port: s.ports[0]} }
@@ -213,22 +205,15 @@ func (s *OnionService) Close() error {
 		delete(s.client.onions, s.id)
 		s.client.mu.Unlock()
 
-		// Unpublish first, so no new connections arrive while we tear the
-		// local listener down.
-		if delErr := s.client.backend.OnionDel(s.id); delErr != nil && !errors.Is(delErr, errClosed) {
-			err = delErr
-		}
-		if closeErr := s.local.Close(); closeErr != nil && err == nil {
-			err = closeErr
-		}
+		err = s.listener.Close()
 	})
 	return err
 }
 
-// closeLocal tears down the local listener without touching the backend, for
-// use when the client itself is going away.
+// closeLocal tears down the listener without mutating the client's onion map,
+// for use when the client itself is closing.
 func (s *OnionService) closeLocal() {
-	s.closeOnce.Do(func() { s.local.Close() })
+	s.closeOnce.Do(func() { _ = s.listener.Close() })
 }
 
 // onionAddr is the net.Addr of an onion service.

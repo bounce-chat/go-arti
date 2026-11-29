@@ -1,59 +1,24 @@
 //! The configuration blob handed across the FFI boundary.
 //!
-//! The Go side owns the job of turning bine's torrc-style command line into
-//! this struct; everything here is already normalised.
+//! The Go side turns its `Config` struct into this JSON blob; everything here
+//! is already normalised.
 
 use std::path::PathBuf;
 
 use arti_client::config::{TorClientConfig, TorClientConfigBuilder};
 use serde::Deserialize;
 
-/// How the SOCKS listener should be bound.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SocksPort {
-    /// Do not run a SOCKS listener at all.
-    Disabled,
-    /// Bind to an arbitrary free port and report it back.
-    #[default]
-    Auto,
-    /// Bind to this specific port.
-    Fixed(u16),
-}
-
-impl<'de> Deserialize<'de> for SocksPort {
-    fn deserialize<D>(d: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        // Accepts `"auto"`, `"0"`, `9050`, or `"disabled"`, mirroring torrc.
-        let raw = String::deserialize(d)?;
-        Ok(match raw.as_str() {
-            "auto" | "0" => SocksPort::Auto,
-            "" | "disabled" => SocksPort::Disabled,
-            other => match other.parse::<u16>() {
-                Ok(0) => SocksPort::Auto,
-                Ok(p) => SocksPort::Fixed(p),
-                Err(_) => SocksPort::Disabled,
-            },
-        })
-    }
-}
-
 /// Everything the Rust side needs in order to stand up a client.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// Equivalent of torrc `DataDirectory`. Required.
+    /// Directory where Arti keeps its state and directory cache. Required.
     pub data_directory: String,
-    /// Equivalent of torrc `SocksPort`.
-    pub socks_port: SocksPort,
-    /// Address to bind the SOCKS listener on.
-    pub socks_bind_address: String,
-    /// Equivalent of torrc `DisableNetwork`; bine sets this at startup.
+    /// Start without connecting to the Tor network.
     pub disable_network: bool,
-    /// Equivalent of torrc `UseBridges`.
+    /// Whether to use the configured bridges.
     pub use_bridges: bool,
-    /// Equivalent of torrc `Bridge` lines.
+    /// Torrc-style bridge lines.
     #[serde(deserialize_with = "null_as_default")]
     pub bridges: Vec<String>,
 }
@@ -70,19 +35,6 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Config {
-            data_directory: String::new(),
-            socks_port: SocksPort::default(),
-            socks_bind_address: "127.0.0.1".to_string(),
-            disable_network: false,
-            use_bridges: false,
-            bridges: Vec::new(),
-        }
-    }
-}
-
 impl Config {
     /// Parse the JSON blob handed over from Go.
     pub fn from_json(raw: &str) -> Result<Self, String> {
@@ -94,7 +46,7 @@ impl Config {
     }
 
     /// Arti keeps state and cache separately; both live under the single
-    /// `DataDirectory` that bine hands us, so the layout stays self-contained.
+    /// `data_directory` that Go hands us, so the layout stays self-contained.
     pub fn state_dir(&self) -> PathBuf {
         PathBuf::from(&self.data_directory).join("arti-state")
     }
@@ -112,18 +64,15 @@ impl Config {
         // Only police the directories we create ourselves. Arti otherwise
         // walks the whole ancestor chain and refuses to start if any of it is
         // group- or world-writable, which fails for a data directory under
-        // /tmp or a shared home. C tor checks the data directory itself and
-        // stops there, so this keeps the guarantee that matters - the
-        // directories holding keys and state are private - without rejecting
-        // locations C tor accepted.
+        // /tmp or a shared home.
         builder
             .storage()
             .permissions()
             .ignore_prefix(PathBuf::from(&self.data_directory));
 
-        // ADD_ONION services are ephemeral in C tor: the controller holds the
-        // key and the daemon forgets it on shutdown. An in-memory keystore is
-        // the faithful equivalent, and it keeps onion keys off disk.
+        // Onion services are ephemeral: the caller holds the identity key and
+        // the client forgets it on shutdown. An in-memory keystore keeps onion
+        // keys off disk.
         builder
             .storage()
             .keystore()
@@ -156,21 +105,6 @@ mod test {
     #[test]
     fn data_directory_is_required() {
         assert!(Config::from_json("{}").is_err());
-    }
-
-    #[test]
-    fn socks_port_forms() {
-        let parse = |s: &str| {
-            Config::from_json(&format!(
-                r#"{{"data_directory":"/tmp/x","socks_port":"{s}"}}"#
-            ))
-            .unwrap()
-            .socks_port
-        };
-        assert_eq!(parse("auto"), SocksPort::Auto);
-        assert_eq!(parse("0"), SocksPort::Auto);
-        assert_eq!(parse("9050"), SocksPort::Fixed(9050));
-        assert_eq!(parse("disabled"), SocksPort::Disabled);
     }
 
     /// Go marshals a nil slice as `null`, so the config must survive it.

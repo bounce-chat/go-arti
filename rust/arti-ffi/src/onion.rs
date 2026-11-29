@@ -1,54 +1,51 @@
-//! ADD_ONION / DEL_ONION, expressed in Arti terms.
+//! Onion service lifecycle and in-process stream acceptance.
 //!
-//! The key formats line up exactly: control-spec's `ED25519-V3` blob is a
-//! base64'd 64-byte expanded ed25519 secret key, and `HsIdKeypair` stores
-//! precisely that, in `(a,r)` form, for C tor compatibility.
+//! The key formats line up exactly with C tor's `ED25519-V3` blob: a base64'd
+//! 64-byte expanded ed25519 secret key, which `HsIdKeypair` stores in `(a,r)`
+//! form. Incoming rendezvous streams are accepted directly in-process via
+//! `tor_hsservice::handle_rend_requests` and handed over FFI as [`Stream`]
+//! handles, without binding any localhost socket.
 
-use std::net::SocketAddr;
-use std::str::FromStr;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use arti_client::TorClient;
 use base64::Engine as _;
 use futures::StreamExt as _;
 use safelog::DisplayRedacted as _;
 use serde::{Deserialize, Serialize};
+use tokio::runtime::Runtime;
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
+use tor_cell::relaycell::msg::Connected;
 use tor_hscrypto::pk::{HsId, HsIdKey, HsIdKeypair};
-use tor_hsrproxy::config::{
-    Encapsulation, ProxyAction, ProxyConfigBuilder, ProxyPattern, ProxyRule, TargetAddr,
-};
-use tor_hsrproxy::OnionServiceReverseProxy;
 use tor_hsservice::config::OnionServiceConfigBuilder;
-use tor_hsservice::{HsNickname, RunningOnionService};
+use tor_hsservice::{handle_rend_requests, HsNickname, RunningOnionService, StreamRequest};
 use tor_llcrypto::pk::ed25519;
+use tor_proto::stream::IncomingStreamRequest;
 use tor_rtcompat::PreferredRuntime;
 
 use crate::events::{Event, Sender};
+use crate::stream::{await_signal, IoError, Stream};
 
-/// One `Port=` mapping from an ADD_ONION request.
-#[derive(Debug, Clone, Deserialize)]
-pub struct PortMap {
-    /// The port exposed on the onion address.
-    pub virtual_port: u16,
-    /// Where to forward it, e.g. `127.0.0.1:8080`.
-    pub target: String,
-}
+/// Bounded accept queue depth between Arti's rendezvous pump and Go's
+/// `Accept` loop, providing natural backpressure under inbound floods.
+const ACCEPT_QUEUE_DEPTH: usize = 128;
 
-/// An ADD_ONION request, already parsed by the Go control shim.
+/// Request to launch an onion service.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AddRequest {
     /// `NEW` or `ED25519-V3`.
     pub key_type: String,
     /// `BEST`/`ED25519-V3` for `NEW`, otherwise the base64 secret key.
     pub key_blob: String,
-    /// Virtual-to-local port mappings; at least one is required.
-    pub ports: Vec<PortMap>,
+    /// Virtual ports to accept on the onion address; at least one is required.
+    pub ports: Vec<u16>,
     /// Whether the caller asked us not to hand the private key back.
     #[serde(default)]
     pub discard_pk: bool,
 }
 
-/// The response to an ADD_ONION request.
+/// Response from launching an onion service.
 #[derive(Debug, Clone, Serialize)]
 pub struct AddResponse {
     /// The onion address, without the `.onion` suffix.
@@ -58,36 +55,109 @@ pub struct AddResponse {
     pub secret_key: Option<String>,
 }
 
-/// A launched service, retained so DEL_ONION can tear it down.
-pub struct Service {
-    /// Keeps the service alive; the service stops once this is dropped.
-    _service: Arc<RunningOnionService>,
-    /// The reverse proxy forwarding rendezvous requests to local ports.
-    proxy: Arc<OnionServiceReverseProxy>,
-    /// Background tasks: the proxy loop and the status watcher.
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+/// A launched onion service backing Go's `OnionService` (`net.Listener`).
+pub struct OnionListener {
+    runtime: Arc<Runtime>,
+    /// Keeps the service alive; cleared on close so the service stops publishing.
+    service: Mutex<Option<Arc<RunningOnionService>>>,
+    /// Pending accepted-port stream requests waiting for `accept`.
+    accept_rx: AsyncMutex<mpsc::Receiver<(StreamRequest, u16)>>,
+    /// Signalled on `close` to unblock `accept` and stop background tasks.
+    closed_tx: watch::Sender<bool>,
+    /// Signalled when the owning `Client` shuts down.
+    client_shutdown: watch::Receiver<bool>,
+    /// Background tasks: the rendezvous pump and the status watcher.
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
-impl Service {
-    /// Stop the service and its background tasks.
+impl OnionListener {
+    /// Block until an inbound stream arrives on one of the configured virtual
+    /// ports, or until the listener or owning client is closed.
+    pub fn accept(&self) -> Result<(Stream, u16), IoError> {
+        if *self.closed_tx.borrow() || *self.client_shutdown.borrow() {
+            return Err(IoError::Closed);
+        }
+
+        let mut closed_rx = self.closed_tx.subscribe();
+        let mut shutdown_rx = self.client_shutdown.clone();
+
+        self.runtime.block_on(async {
+            loop {
+                let (stream_req, port) = {
+                    let mut rx = tokio::select! {
+                        biased;
+                        _ = await_signal(&mut closed_rx) => return Err(IoError::Closed),
+                        _ = await_signal(&mut shutdown_rx) => return Err(IoError::Closed),
+                        guard = self.accept_rx.lock() => guard,
+                    };
+
+                    tokio::select! {
+                        biased;
+                        _ = await_signal(&mut closed_rx) => return Err(IoError::Closed),
+                        _ = await_signal(&mut shutdown_rx) => return Err(IoError::Closed),
+                        item = rx.recv() => match item {
+                            Some(v) => v,
+                            None => return Err(IoError::Closed),
+                        },
+                    }
+                };
+
+                let accepted = tokio::select! {
+                    biased;
+                    _ = await_signal(&mut closed_rx) => return Err(IoError::Closed),
+                    _ = await_signal(&mut shutdown_rx) => return Err(IoError::Closed),
+                    res = stream_req.accept(Connected::new_empty()) => res,
+                };
+
+                match accepted {
+                    Ok(data_stream) => {
+                        let stream = Stream::from_data_stream(
+                            Arc::clone(&self.runtime),
+                            data_stream,
+                            self.client_shutdown.clone(),
+                        );
+                        return Ok((stream, port));
+                    }
+                    // The remote client vanished before we could send CONNECTED;
+                    // keep waiting for the next stream, just like TCP accept(2).
+                    Err(_) => continue,
+                }
+            }
+        })
+    }
+
+    /// Stop publishing the service, abort background tasks, and unblock any
+    /// in-flight `accept` calls. Idempotent.
     ///
-    /// This stops the service serving traffic, but it does not synchronously
-    /// release everything the service held: the state directory keeps its lock
-    /// until Arti's own background tasks have wound down, which can outlast
-    /// this call. That is why each launch takes a fresh nickname - see
-    /// [`launch`].
-    pub fn shutdown(self) {
-        self.proxy.shutdown();
-        for task in self.tasks {
+    /// Note that Arti's own background tasks can hold the service's state
+    /// directory lock briefly after this returns. That is why each launch
+    /// takes a fresh nickname — see [`launch`].
+    pub fn close(&self) {
+        self.closed_tx.send_replace(true);
+        let tasks: Vec<_> = self
+            .tasks
+            .lock()
+            .expect("poisoned lock")
+            .drain(..)
+            .collect();
+        for task in tasks {
             task.abort();
         }
+        let service = self.service.lock().expect("poisoned lock").take();
+        drop(service);
     }
 }
 
-/// Turn an ADD_ONION key specification into a keypair.
+impl Drop for OnionListener {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Turn an onion key specification into a keypair.
 ///
 /// Returns the keypair alongside its base64 `ED25519-V3` blob, so the caller
-/// can echo a generated key back to the controller.
+/// can echo a generated key back to persist it.
 pub fn keypair_for(key_type: &str, key_blob: &str) -> Result<(HsIdKeypair, String), String> {
     match key_type {
         "NEW" => match key_blob {
@@ -128,15 +198,25 @@ pub fn service_id_of(keypair: &HsIdKeypair) -> String {
     full.trim_end_matches(".onion").to_string()
 }
 
-/// Launch an onion service for an ADD_ONION request.
+/// Launch an onion service and return its metadata and in-process listener.
 pub fn launch(
+    runtime: Arc<Runtime>,
     client: &TorClient<PreferredRuntime>,
     req: &AddRequest,
     events: Sender,
-) -> Result<(AddResponse, Service), String> {
+    client_shutdown: watch::Receiver<bool>,
+) -> Result<(AddResponse, Arc<OnionListener>), String> {
     if req.ports.is_empty() {
-        return Err("at least one Port= mapping is required".to_string());
+        return Err("at least one virtual port is required".to_string());
     }
+    let mut allowed_ports = HashSet::with_capacity(req.ports.len());
+    for &port in &req.ports {
+        if port == 0 {
+            return Err("invalid virtual port 0".to_string());
+        }
+        allowed_ports.insert(port);
+    }
+
     let (keypair, blob) = keypair_for(&req.key_type, &req.key_blob)?;
     let service_id = service_id_of(&keypair);
 
@@ -146,7 +226,7 @@ pub fn launch(
     // It cannot be derived from the service ID: the keystore rejects
     // re-inserting an identity key it already holds under that nickname, and
     // the state directory keeps its lock until the previous instance's tasks
-    // have wound down, which DEL_ONION does not wait for.
+    // have wound down, which close() does not wait for.
     //
     // Nor can it be a per-process counter. Our keystore is ephemeral, so the
     // introduction point keys never survive a restart - but the state
@@ -157,25 +237,8 @@ pub fn launch(
     let nickname = HsNickname::new(format!("svc-{}", unique_service_slug()))
         .map_err(|e| format!("cannot build service nickname: {e}"))?;
 
-    let mut proxy_builder = ProxyConfigBuilder::default();
-    let mut rules = Vec::with_capacity(req.ports.len());
-    for port in &req.ports {
-        let target: SocketAddr = SocketAddr::from_str(&port.target)
-            .map_err(|e| format!("invalid target {:?}: {e}", port.target))?;
-        let pattern = ProxyPattern::one_port(port.virtual_port)
-            .map_err(|e| format!("invalid virtual port {}: {e}", port.virtual_port))?;
-        rules.push(ProxyRule::new(
-            pattern,
-            ProxyAction::Forward(Encapsulation::Simple, TargetAddr::Inet(target)),
-        ));
-    }
-    *proxy_builder.proxy_ports() = rules;
-    let proxy_config = proxy_builder
-        .build()
-        .map_err(|e| format!("invalid port mapping: {e}"))?;
-
     let svc_config = OnionServiceConfigBuilder::default()
-        .nickname(nickname.clone())
+        .nickname(nickname)
         .build()
         .map_err(|e| format!("invalid onion service config: {e}"))?;
 
@@ -184,33 +247,75 @@ pub fn launch(
         .map_err(|e| format!("failed to launch onion service: {e}"))?
         .ok_or_else(|| "onion service was disabled by configuration".to_string())?;
 
-    let proxy = OnionServiceReverseProxy::new(proxy_config);
-    let mut tasks = Vec::with_capacity(2);
+    let (closed_tx, _) = watch::channel(false);
+    let (accept_tx, accept_rx) = mpsc::channel(ACCEPT_QUEUE_DEPTH);
 
-    let proxy_task = {
-        let proxy = proxy.clone();
-        let runtime = client.runtime().clone();
-        let nickname = nickname.clone();
-        tokio::spawn(async move {
-            let _ = proxy
-                .handle_requests(runtime, nickname, rend_requests)
-                .await;
+    let mut tasks = Vec::with_capacity(2);
+    let pump_task = {
+        let mut closed_rx = closed_tx.subscribe();
+        let mut shutdown_rx = client_shutdown.clone();
+        runtime.spawn(async move {
+            let mut stream_requests = handle_rend_requests(rend_requests);
+            loop {
+                let maybe_req = tokio::select! {
+                    biased;
+                    _ = await_signal(&mut closed_rx) => break,
+                    _ = await_signal(&mut shutdown_rx) => break,
+                    item = stream_requests.next() => item,
+                };
+                let Some(stream_req) = maybe_req else {
+                    break;
+                };
+                // Match C tor / tor-hsrproxy behavior: accept BEGIN requests
+                // for configured ports (ignoring address/flags) and destroy
+                // the circuit for any other command or unconfigured port.
+                let port = match stream_req.request() {
+                    IncomingStreamRequest::Begin(begin)
+                        if allowed_ports.contains(&begin.port()) =>
+                    {
+                        begin.port()
+                    }
+                    _ => {
+                        let _ = stream_req.shutdown_circuit();
+                        continue;
+                    }
+                };
+                let sent = tokio::select! {
+                    biased;
+                    _ = await_signal(&mut closed_rx) => break,
+                    _ = await_signal(&mut shutdown_rx) => break,
+                    res = accept_tx.send((stream_req, port)) => res,
+                };
+                if sent.is_err() {
+                    break;
+                }
+            }
         })
     };
-    tasks.push(proxy_task);
+    tasks.push(pump_task);
 
-    tasks.push(spawn_status_watcher(&service, service_id.clone(), events));
+    tasks.push(spawn_status_watcher(
+        &runtime,
+        &service,
+        service_id.clone(),
+        events,
+    ));
+
+    let listener = Arc::new(OnionListener {
+        runtime,
+        service: Mutex::new(Some(service)),
+        accept_rx: AsyncMutex::new(accept_rx),
+        closed_tx,
+        client_shutdown,
+        tasks: Mutex::new(tasks),
+    });
 
     Ok((
         AddResponse {
             service_id,
             secret_key: if req.discard_pk { None } else { Some(blob) },
         },
-        Service {
-            _service: service,
-            proxy,
-            tasks,
-        },
+        listener,
     ))
 }
 
@@ -225,13 +330,13 @@ fn unique_service_slug() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Translate Arti's onion service status into the `HS_DESC` events bine waits
-/// on when publishing a service.
+/// Translate Arti's onion service status into `hs_desc` events for Go.
 ///
 /// The mapping is necessarily lossy: Arti reports one aggregate state rather
 /// than per-HSDir upload results, so a single `UPLOAD` is emitted when
 /// publishing starts and a single `UPLOADED` once a descriptor has gone up.
 fn spawn_status_watcher(
+    runtime: &Runtime,
     service: &Arc<RunningOnionService>,
     service_id: String,
     events: Sender,
@@ -239,7 +344,7 @@ fn spawn_status_watcher(
     use tor_hsservice::status::State;
 
     let mut stream = service.status_events();
-    tokio::spawn(async move {
+    runtime.spawn(async move {
         let mut announced_upload = false;
         let mut announced_uploaded = false;
 
@@ -319,7 +424,7 @@ mod test {
         assert_eq!(id.len(), 56, "v3 onion ids are 56 base32 chars");
 
         // Re-importing the blob must land on the same onion address, which is
-        // what makes a bine-persisted key usable across restarts.
+        // what makes a persisted key usable across restarts.
         let (kp2, blob2) = keypair_for("ED25519-V3", &blob).unwrap();
         assert_eq!(blob, blob2);
         assert_eq!(id, service_id_of(&kp2));
@@ -328,7 +433,7 @@ mod test {
     #[test]
     fn matches_the_c_tor_test_vector() {
         // From tor-hscrypto's own C-tor-generated vector: this pins the
-        // expanded-key interpretation that control-spec's ED25519-V3 uses.
+        // expanded-key interpretation that ED25519-V3 uses.
         let secret: [u8; 64] = [
             0xD8, 0xC7, 0xFF, 0x0E, 0x31, 0x29, 0x5B, 0x66, 0x54, 0x0D, 0x78, 0x9A, 0xF3, 0xE3,
             0xDF, 0x99, 0x20, 0x38, 0xA9, 0x59, 0x2E, 0xEA, 0x01, 0xD8, 0xB7, 0xCB, 0xA0, 0x6D,

@@ -161,13 +161,14 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-util",
+ "tor-cell",
  "tor-config",
  "tor-hscrypto",
- "tor-hsrproxy",
  "tor-hsservice",
  "tor-keymgr",
  "tor-llcrypto",
  "tor-persist",
+ "tor-proto",
  "tor-rtcompat",
  "tracing",
  "tracing-subscriber",
@@ -1321,19 +1322,6 @@ checksum = "b1f9e3d69d39e4862ffed03ed071a76f9a13ba1d9109d355b0f0aa6b15e393c4"
 dependencies = [
  "futures-core",
  "futures-sink",
-]
-
-[[package]]
-name = "futures-copy"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe74883b196bb943118f4c87c29b9b349bfcabc02f3eef22b91cc42f6f3d7030"
-dependencies = [
- "extend",
- "futures",
- "libc",
- "pin-project",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4378,35 +4366,6 @@ dependencies = [
  "void",
  "web-time-compat",
  "zeroize",
-]
-
-[[package]]
-name = "tor-hsrproxy"
-version = "0.48.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "250b12ca49d1bd3bb228bed3cc02fbae246ee71727f667c6336804f1e2bcd046"
-dependencies = [
- "derive-deftly",
- "futures",
- "futures-copy",
- "itertools",
- "oneshot-fused-workaround",
- "rangemap",
- "safelog",
- "serde",
- "serde_with",
- "strum",
- "thiserror 2.0.21",
- "tor-async-utils",
- "tor-cell",
- "tor-config",
- "tor-error",
- "tor-hsservice",
- "tor-log-ratelim",
- "tor-proto",
- "tor-rtcompat",
- "tracing",
- "void",
 ]
 
 [[package]]

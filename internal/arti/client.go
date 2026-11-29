@@ -2,9 +2,9 @@ package arti
 
 // The Arti client.
 //
-// This talks to Arti on its own terms - bootstrap as a call, connectivity as
-// an event stream, onion services as net.Listeners - rather than translating
-// through a control protocol Arti does not have.
+// This talks to Arti directly over FFI - bootstrap as a call, connectivity as
+// an event stream, dialing as direct streams, and onion services as
+// net.Listeners - without opening any localhost sockets.
 
 import (
 	"context"
@@ -33,11 +33,6 @@ type Config struct {
 	// It is created if missing, with owner-only permissions. Arti refuses to
 	// use a directory that others can write to.
 	DataDir string
-
-	// SocksPort is the port for the SOCKS listener that backs DialContext.
-	// Zero picks a free port, which is almost always what you want. It is
-	// bound on the loopback interface only.
-	SocksPort int
 
 	// Bridges are torrc-style bridge lines. Setting any enables bridge use.
 	Bridges []string
@@ -69,7 +64,7 @@ type Status struct {
 type Client struct {
 	backend *artiClient
 
-	// mu guards the subscriber list and closed.
+	// mu guards the subscriber list, onions map, and closed.
 	mu          sync.Mutex
 	subscribers []chan Status
 	onions      map[string]*OnionService
@@ -78,11 +73,6 @@ type Client struct {
 	// status caches the most recent status for Status().
 	status   Status
 	statusMu sync.RWMutex
-
-	// dialer is built lazily, once a SOCKS address is known.
-	dialerOnce sync.Once
-	dialer     proxy.Dialer
-	dialerErr  error
 
 	// done is closed when the client shuts down, stopping the event pump.
 	done chan struct{}
@@ -97,19 +87,13 @@ func Open(cfg Config) (*Client, error) {
 		return nil, errors.New("arti: DataDir is required")
 	}
 
-	socks := "auto"
-	if cfg.SocksPort > 0 {
-		socks = strconv.Itoa(cfg.SocksPort)
-	}
 	bridges := cfg.Bridges
 	if bridges == nil {
 		bridges = []string{}
 	}
 
 	encoded, err := artiConfig{
-		DataDirectory:    cfg.DataDir,
-		SocksPort:        socks,
-		SocksBindAddress: "127.0.0.1",
+		DataDirectory: cfg.DataDir,
 		// Bootstrapping is what Bootstrap is for.
 		DisableNetwork: true,
 		UseBridges:     len(bridges) > 0,
@@ -224,7 +208,7 @@ func (c *Client) unsubscribe(ch <-chan Status) {
 	}
 }
 
-// DialContext opens a connection through Tor.
+// DialContext opens a connection through Tor directly over FFI.
 //
 // The address may be an onion address or an ordinary host:port. Only "tcp"
 // networks are supported.
@@ -232,30 +216,50 @@ func (c *Client) DialContext(ctx context.Context, network, address string) (net.
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
 		return nil, fmt.Errorf("arti: unsupported network %q", network)
 	}
-	dialer, err := c.socksDialer()
+	host, portStr, err := net.SplitHostPort(address)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("arti: invalid address %q: %w", address, err)
 	}
-	if ctxDialer, ok := dialer.(proxy.ContextDialer); ok {
-		return ctxDialer.DialContext(ctx, network, address)
+	if host == "" {
+		return nil, fmt.Errorf("arti: invalid address %q: missing host", address)
 	}
-	return dialer.Dial(network, address)
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 {
+		return nil, fmt.Errorf("arti: invalid port in %q", address)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("arti: dial %s: %w", address, err)
+	}
+
+	tok := newCancelToken()
+	defer tok.free()
+	stop := context.AfterFunc(ctx, tok.cancel)
+	defer stop()
+
+	conn, err := c.backend.Connect(host, uint16(port), address, tok)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("arti: dial %s: %w", address, ctxErr)
+		}
+		return nil, fmt.Errorf("arti: dial %s: %w", address, err)
+	}
+	return conn, nil
 }
 
 // Dialer returns a dialer that routes through Tor, for APIs that want one.
-func (c *Client) Dialer() (proxy.Dialer, error) { return c.socksDialer() }
+func (c *Client) Dialer() (proxy.Dialer, error) { return clientDialer{client: c}, nil }
 
-// socksDialer builds the SOCKS dialer once the listener address is known.
-func (c *Client) socksDialer() (proxy.Dialer, error) {
-	c.dialerOnce.Do(func() {
-		addr := c.backend.SocksAddr()
-		if addr == "" {
-			c.dialerErr = errors.New("arti: no SOCKS listener is running")
-			return
-		}
-		c.dialer, c.dialerErr = proxy.SOCKS5("tcp", addr, nil, proxy.Direct)
-	})
-	return c.dialer, c.dialerErr
+// clientDialer adapts Client.DialContext to proxy.Dialer and proxy.ContextDialer.
+type clientDialer struct {
+	client *Client
+}
+
+func (d clientDialer) Dial(network, addr string) (net.Conn, error) {
+	return d.client.DialContext(context.Background(), network, addr)
+}
+
+func (d clientDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d.client.DialContext(ctx, network, addr)
 }
 
 // Close shuts the client down and releases it.

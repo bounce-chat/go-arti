@@ -1,21 +1,22 @@
 //! The long-lived object behind an `arti_client_t` handle.
 
-use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
 
 use arti_client::{BootstrapBehavior, DormantMode, TorClient};
 use futures::StreamExt as _;
 use serde::Serialize;
+use tokio::runtime::Runtime;
+use tokio::sync::watch;
 use tor_rtcompat::PreferredRuntime;
 
-use crate::config::{Config, SocksPort};
+use crate::config::Config;
 use crate::events::{self, Event, Queue, Sender};
-use crate::onion::{self, AddRequest, AddResponse, Service};
+use crate::onion::{self, AddRequest, AddResponse, OnionListener};
+use crate::stream::{await_signal, CancelToken, IoError, Stream};
 
-/// The bootstrap snapshot reported by `GETINFO status/bootstrap-phase`.
+/// The bootstrap snapshot reported by `arti_bootstrap_status`.
 #[derive(Debug, Clone, Serialize)]
 pub struct BootstrapStatus {
     /// Completion percentage, 0-100.
@@ -24,30 +25,33 @@ pub struct BootstrapStatus {
     pub tag: String,
     /// Human-readable phase description.
     pub summary: String,
-    /// `"up"` or `"down"`, backing `GETINFO network-liveness`.
+    /// `"up"` or `"down"`.
     pub liveness: &'static str,
 }
 
-/// A running Arti client, plus everything the control shim needs to describe it.
+/// A running Arti client, holding its runtime, event queue, and live onion
+/// listeners.
 pub struct Client {
-    /// The tokio runtime every Arti task runs on.
-    runtime: tokio::runtime::Runtime,
+    /// The tokio runtime every Arti task runs on. Shared with live listeners
+    /// and streams so freeing `Client` before a connection finishes closing
+    /// never causes a use-after-free.
+    runtime: Arc<Runtime>,
     /// The Arti client itself.
     tor: Arc<TorClient<PreferredRuntime>>,
-    /// Parsed configuration, retained for the SOCKS bind address.
+    /// Parsed configuration.
     config: Config,
-    /// Where the SOCKS listener ended up, once started.
-    socks_addr: Mutex<Option<SocketAddr>>,
     /// Producer handle for asynchronous events.
     events: Sender,
     /// Consumer side, drained by `arti_next_event`.
     queue: Mutex<Queue>,
-    /// Live onion services, keyed by service ID.
-    services: Mutex<HashMap<String, Service>>,
+    /// Live onion listeners so `shutdown` can stop publishing them right away.
+    listeners: Mutex<Vec<Weak<OnionListener>>>,
     /// Whether the network is currently enabled.
     net_enabled: AtomicBool,
     /// Whether `start` has run.
     started: AtomicBool,
+    /// Signalled on `shutdown` to unblock connects, accepts, and streams.
+    shutdown_tx: watch::Sender<bool>,
     /// Signalled by `shutdown`, awaited by `wait`.
     exit: (Mutex<bool>, Condvar),
 }
@@ -55,9 +59,8 @@ pub struct Client {
 impl Client {
     /// Build a client from the JSON configuration handed over by Go.
     ///
-    /// This creates the Arti client but does not touch the network: bine
-    /// starts Tor with `DisableNetwork 1` and enables it later over the
-    /// control connection.
+    /// This creates the Arti client without touching the network; bootstrap is
+    /// started later when `set_network_enabled(true)` is called.
     pub fn new(config_json: &str) -> Result<Client, String> {
         install_crypto_provider();
         install_log_subscriber();
@@ -71,10 +74,12 @@ impl Client {
         create_private_dir(&config.cache_dir())
             .map_err(|e| format!("cannot create cache directory: {e}"))?;
 
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .map_err(|e| format!("cannot start async runtime: {e}"))?;
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("cannot start async runtime: {e}"))?,
+        );
 
         let tor = runtime.block_on(async {
             let rt = PreferredRuntime::current()
@@ -87,34 +92,26 @@ impl Client {
         })?;
 
         let (events, queue) = events::channel();
+        let (shutdown_tx, _) = watch::channel(false);
 
         Ok(Client {
             runtime,
             tor,
             config,
-            socks_addr: Mutex::new(None),
             events,
             queue: Mutex::new(queue),
-            services: Mutex::new(HashMap::new()),
+            listeners: Mutex::new(Vec::new()),
             net_enabled: AtomicBool::new(false),
             started: AtomicBool::new(false),
+            shutdown_tx,
             exit: (Mutex::new(false), Condvar::new()),
         })
     }
 
-    /// Start the SOCKS listener and the bootstrap-status pump.
+    /// Start the bootstrap-status pump. Does not open any local sockets.
     pub fn start(&self) -> Result<(), String> {
         if self.started.swap(true, Ordering::SeqCst) {
             return Err("already started".to_string());
-        }
-
-        if let Some(bind) = self.socks_bind_addr()? {
-            let tor = Arc::clone(&self.tor);
-            let (addr, _task) = self
-                .runtime
-                .block_on(async move { crate::socks::spawn(tor, bind).await })
-                .map_err(|e| format!("cannot bind SOCKS listener: {e}"))?;
-            *self.socks_addr.lock().expect("poisoned lock") = Some(addr);
         }
 
         self.spawn_bootstrap_watcher();
@@ -125,21 +122,7 @@ impl Client {
         Ok(())
     }
 
-    /// Resolve the configured SOCKS bind address, if a listener is wanted.
-    fn socks_bind_addr(&self) -> Result<Option<SocketAddr>, String> {
-        let port = match self.config.socks_port {
-            SocksPort::Disabled => return Ok(None),
-            SocksPort::Auto => 0,
-            SocksPort::Fixed(p) => p,
-        };
-        let host = self.config.socks_bind_address.trim();
-        let addr = format!("{host}:{port}")
-            .parse::<SocketAddr>()
-            .map_err(|e| format!("invalid SOCKS bind address {host:?}: {e}"))?;
-        Ok(Some(addr))
-    }
-
-    /// Forward Arti's bootstrap progress to the event queue as STATUS_CLIENT.
+    /// Forward Arti's bootstrap progress to the event queue.
     fn spawn_bootstrap_watcher(&self) {
         let mut stream = self.tor.bootstrap_events();
         let events = self.events.clone();
@@ -159,20 +142,12 @@ impl Client {
         });
     }
 
-    /// The address the SOCKS listener is bound to, if any.
-    pub fn socks_addr(&self) -> Option<SocketAddr> {
-        *self.socks_addr.lock().expect("poisoned lock")
-    }
-
     /// The current bootstrap phase.
     pub fn bootstrap_status(&self) -> BootstrapStatus {
         summarize(&self.tor.bootstrap_status())
     }
 
     /// Enable or disable use of the wider Tor network.
-    ///
-    /// This backs `SETCONF DisableNetwork`, which bine uses to defer bootstrap
-    /// until the caller actually wants it.
     pub fn set_network_enabled(&self, enabled: bool) -> Result<(), String> {
         if self.net_enabled.swap(enabled, Ordering::SeqCst) == enabled {
             return Ok(());
@@ -196,48 +171,90 @@ impl Client {
         self.net_enabled.load(Ordering::SeqCst)
     }
 
-    /// Handle an ADD_ONION request.
-    pub fn onion_add(&self, req: &AddRequest) -> Result<AddResponse, String> {
-        // Onion services need a bootstrapped client, and C tor implicitly
-        // bootstraps for ADD_ONION too.
-        self.set_network_enabled(true)?;
+    /// Open an outbound Tor stream directly to `host:port`, aborting promptly
+    /// if `cancel` triggers or the client shuts down.
+    pub fn connect(
+        &self,
+        host: &str,
+        port: u16,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Stream, IoError> {
+        if *self.shutdown_tx.borrow() {
+            return Err(IoError::Closed);
+        }
+        if let Some(tok) = cancel {
+            if tok.is_cancelled() {
+                return Err(IoError::Other("dial cancelled".to_string()));
+            }
+        }
+        if host.is_empty() || port == 0 {
+            return Err(IoError::Other("invalid target address".to_string()));
+        }
 
-        // Wait for it rather than racing the background bootstrap task.
-        // `set_network_enabled` only spawns bootstrapping, and this client is
-        // built with `BootstrapBehavior::Manual`, so Arti refuses to launch a
-        // service on a client that has not finished - it does not wait on our
-        // behalf. `bootstrap` is idempotent and returns immediately once the
-        // client is ready, so this costs nothing on an already-running client.
-        //
-        // Note this must happen before entering the runtime below: calling
-        // `block_on` from inside a runtime context panics.
-        self.runtime
-            .block_on(self.tor.bootstrap())
-            .map_err(|e| format!("failed to bootstrap: {e}"))?;
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        let mut cancel_rx = cancel.map(|tok| tok.subscribe());
 
-        let _guard = self.runtime.enter();
-        let (resp, service) = onion::launch(&self.tor, req, self.events.clone())?;
-        self.services
-            .lock()
-            .expect("poisoned lock")
-            .insert(resp.service_id.clone(), service);
-        Ok(resp)
+        self.runtime.block_on(async {
+            let cancel_fut = async {
+                match cancel_rx.as_mut() {
+                    Some(rx) => await_signal(rx).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+
+            tokio::select! {
+                biased;
+                _ = await_signal(&mut shutdown_rx) => Err(IoError::Closed),
+                _ = cancel_fut => Err(IoError::Other("dial cancelled".to_string())),
+                res = self.tor.connect((host, port)) => match res {
+                    Ok(data_stream) => Ok(Stream::from_data_stream(
+                        Arc::clone(&self.runtime),
+                        data_stream,
+                        self.shutdown_tx.subscribe(),
+                    )),
+                    Err(e) => Err(IoError::Other(e.to_string())),
+                },
+            }
+        })
     }
 
-    /// Handle a DEL_ONION request.
-    pub fn onion_del(&self, service_id: &str) -> Result<(), String> {
-        let service = self
-            .services
-            .lock()
-            .expect("poisoned lock")
-            .remove(service_id);
-        match service {
-            Some(svc) => {
-                svc.shutdown();
-                Ok(())
-            }
-            None => Err(format!("no such onion service: {service_id}")),
+    /// Launch an onion service and return its metadata and in-process listener.
+    pub fn onion_listen(
+        &self,
+        req: &AddRequest,
+    ) -> Result<(AddResponse, Arc<OnionListener>), String> {
+        if *self.shutdown_tx.borrow() {
+            return Err("tor client is closed".to_string());
         }
+
+        // Onion services need a bootstrapped client.
+        self.set_network_enabled(true)?;
+
+        // Wait for bootstrap rather than racing the background bootstrap task,
+        // while staying responsive to shutdown.
+        let mut shutdown_rx = self.shutdown_tx.subscribe();
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = await_signal(&mut shutdown_rx) => Err("tor client is closed".to_string()),
+                res = self.tor.bootstrap() => res.map_err(|e| format!("failed to bootstrap: {e}")),
+            }
+        })?;
+
+        let _guard = self.runtime.enter();
+        let (resp, listener) = onion::launch(
+            Arc::clone(&self.runtime),
+            &self.tor,
+            req,
+            self.events.clone(),
+            self.shutdown_tx.subscribe(),
+        )?;
+
+        let mut listeners = self.listeners.lock().expect("poisoned lock");
+        listeners.retain(|w| w.strong_count() > 0);
+        listeners.push(Arc::downgrade(&listener));
+
+        Ok((resp, listener))
     }
 
     /// Wait up to `timeout` for the next asynchronous event.
@@ -246,17 +263,19 @@ impl Client {
         queue.next(timeout)
     }
 
-    /// Ask the client to stop; `wait` returns once this has been called.
+    /// Ask the client to stop; unblocks `wait`, connects, accepts, and streams.
     pub fn shutdown(&self) {
-        let services: Vec<_> = self
-            .services
+        self.shutdown_tx.send_replace(true);
+
+        let listeners: Vec<_> = self
+            .listeners
             .lock()
             .expect("poisoned lock")
-            .drain()
-            .map(|(_, svc)| svc)
+            .drain(..)
+            .filter_map(|w| w.upgrade())
             .collect();
-        for svc in services {
-            svc.shutdown();
+        for listener in listeners {
+            listener.close();
         }
 
         let (lock, cvar) = &self.exit;
@@ -392,20 +411,15 @@ fn install_crypto_provider() {
     });
 }
 
-/// Condense Arti's bootstrap status into the shape a control-port client wants.
-///
-/// Arti has no equivalent of C tor's bootstrap tags, so we synthesize a small
-/// set that spans the same range. Only `done` is load-bearing: bine treats
-/// progress 100 as "bootstrapped".
+/// Condense Arti's bootstrap status into the shape reported over FFI.
 fn summarize(status: &arti_client::status::BootstrapStatus) -> BootstrapStatus {
     use arti_client::status::BlockageKind;
 
     // `ready_for_traffic` is the authority for everything here. Arti's
     // `as_frac` is an explicitly heuristic progress estimate that can reach 1.0
-    // shortly before the client can actually act on a request, and a caller
-    // that sees `TAG=done` will immediately try to use Tor - bine's
-    // EnableNetwork returns on exactly that. Deriving completion and liveness
-    // from the same signal keeps the two from disagreeing.
+    // shortly before the client can actually act on a request. Deriving
+    // completion and liveness from the same signal keeps the two from
+    // disagreeing.
     let ready = status.ready_for_traffic();
 
     let mut progress = (status.as_frac() * 100.0).round().clamp(0.0, 100.0) as u8;
@@ -418,7 +432,7 @@ fn summarize(status: &arti_client::status::BootstrapStatus) -> BootstrapStatus {
     let (tag, summary) = if ready {
         ("done", "Done".to_string())
     } else if let Some(blockage) = status.blocked() {
-        // Being disabled is the normal state before the controller enables the
+        // Being disabled is the normal state before the caller enables the
         // network, and briefly after, until the bootstrap task gets going. It
         // is not a fault, so it must not be reported as one.
         if matches!(blockage.kind(), BlockageKind::Disabled) {
@@ -436,9 +450,6 @@ fn summarize(status: &arti_client::status::BootstrapStatus) -> BootstrapStatus {
         progress,
         tag: tag.to_string(),
         summary,
-        // C tor reports whether it believes the network is reachable; the
-        // closest thing Arti offers is whether it could act on a request right
-        // now, which is what a caller polling this actually wants to know.
         liveness: if ready { "up" } else { "down" },
     }
 }
